@@ -1,7 +1,8 @@
 name: fla-pointcept
 channels:
+  - pyg
   - pytorch
-  - nvidia/label/cuda-12.4.1
+  - nvidia/label/cuda-12.4.4
   - nvidia
   - bioconda
   - conda-forge
@@ -37,6 +38,7 @@ dependencies:
   - matplotlib
   - black
   - open3d
+  - peft
   - pip:
       - --find-links https://data.pyg.org/whl/torch-2.5.0+cu124.html
       - torch-cluster

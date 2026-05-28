@@ -11,6 +11,7 @@ from .stratified_transformer import *
 from .spvcnn import *
 from .octformer import *
 from .oacnns import *
+from .litept import *
 
 from .point_linear_attention import *
 from .point_linear_attention_v2 import *
@@ -34,3 +35,5 @@ from .sgiformer import *
 from .masked_scene_contrast import *
 from .point_prompt_training import *
 from .sonata import *
+from .concerto import *
+from .utonia import *
