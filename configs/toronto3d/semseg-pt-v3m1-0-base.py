@@ -118,10 +118,6 @@ val_transform = [
     ),
 ]
 
-test_transform = [
-    dict(type="CenterShift", apply_z=True),
-    dict(type="ToTensor"),
-]
 data = dict(
     num_classes=num_classes,
     ignore_index=ignore_index,
@@ -142,10 +138,35 @@ data = dict(
     ),
     test=dict(
         type=dataset_type,
-        split="val",
+        split="val",  # 用 L002 进行测试
         data_root=data_root,
-        transform=test_transform,
-        cache=False,
+        transform=[
+            dict(type="CenterShift", apply_z=True),
+        ],
+        test_mode=True,  # 告诉 Dataset 开启碎片化切块模式
+        test_cfg=dict(
+            voxelize=dict(
+                type="GridSample",
+                grid_size=0.06,
+                hash_type="fnv",
+                mode="test",
+                return_grid_coord=True,
+            ),
+            crop=None,
+            post_transform=[
+                dict(type="CenterShift", apply_z=False),
+                dict(type="ToTensor"),
+                dict(
+                    type="Collect",
+                    keys=("coord", "grid_coord", "index"),
+                    feat_keys=("color", "coord"),  # 严格对齐训练时的输入通道 (3+3=6维)
+                ),
+            ],
+            # TTA (Test-Time Augmentation) 测试期增强。这里填入一个缩放比例 1:1 的矩阵，表示原图测试
+            aug_transform=[
+                [dict(type="RandomScale", scale=[1, 1])],
+            ],
+        ),
     ),
 )
 
