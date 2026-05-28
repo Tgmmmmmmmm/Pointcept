@@ -162,6 +162,7 @@ class Trainer(TrainerBase):
 
             # ==========================================================
             # 【修改 2.1：训练开始前，重置显存峰值并记录全局开始时间】
+            # 这个重置在循环外，因此后面的显存统计始终是历史峰值
             # ==========================================================
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
@@ -189,49 +190,54 @@ class Trainer(TrainerBase):
                     self.after_step()
                 # => after epoch
                 self.after_epoch()
-            # => after train
-            self.after_train()
 
-            # ==========================================================
-            # 【修改 2.2：整个训练结束后，计算指标并输出汇总看板】
-            # ==========================================================
-            total_train_time_sec = time.time() - global_train_start_time
-            peak_mem_gb = (
-                torch.cuda.max_memory_allocated() / (1024**3)
-                if torch.cuda.is_available()
-                else 0.0
-            )
-
-            # 估算每个 Iteration 的平均耗时 (ms)
-            try:
-                total_epochs_run = self.max_epoch - self.start_epoch
-                total_iters = total_epochs_run * len(self.train_loader)
-                avg_iter_time_ms = (
-                    (total_train_time_sec / total_iters * 1000)
-                    if total_iters > 0
+                # ==========================================================
+                # 【修改 2.2：每个 Epoch 结束后，动态输出到目前为止的累计汇总看板】
+                # ==========================================================
+                current_time = time.time()
+                accumulated_train_time_sec = current_time - global_train_start_time
+                peak_mem_gb = (
+                    torch.cuda.max_memory_allocated() / (1024**3)
+                    if torch.cuda.is_available()
                     else 0.0
                 )
-            except Exception:
-                avg_iter_time_ms = 0.0
 
-            params_m = getattr(self, "n_parameters", 0) / 1e6
+                # 估算到当前 epoch 为止，每个 Iteration 的累计平均耗时 (ms)
+                try:
+                    # 计算当前一共跑了多少个 epoch (例如 start=0, 当前 epoch=0, 说明跑完 1 个)
+                    epochs_run_so_far = (self.epoch - self.start_epoch) + 1
+                    accumulated_iters = epochs_run_so_far * len(self.train_loader)
+                    avg_iter_time_ms = (
+                        (accumulated_train_time_sec / accumulated_iters * 1000)
+                        if accumulated_iters > 0
+                        else 0.0
+                    )
+                except Exception:
+                    avg_iter_time_ms = 0.0
 
-            self.logger.info("")
-            self.logger.info("*" * 60)
-            self.logger.info(
-                "               FINAL TRAINING RESOURCE SUMMARY              "
-            )
-            self.logger.info("*" * 60)
-            self.logger.info(f" Model Parameters (Trainable) : {params_m:.3f} M")
-            self.logger.info(f" Peak GPU Memory (Training)   : {peak_mem_gb:.3f} GB")
-            self.logger.info(
-                f" Avg Latency per Iteration    : {avg_iter_time_ms:.2f} ms"
-            )
-            self.logger.info(
-                f" Total Training Time          : {total_train_time_sec / 3600:.2f} Hours"
-            )
-            self.logger.info("*" * 60)
-            self.logger.info("")
+                params_m = getattr(self, "n_parameters", 0) / 1e6
+
+                self.logger.info("")
+                self.logger.info("*" * 65)
+                self.logger.info(
+                    f"       CUMULATIVE RESOURCE SUMMARY (Up to Epoch {self.epoch})       "
+                )
+                self.logger.info("*" * 65)
+                self.logger.info(f" Model Parameters (Trainable) : {params_m:.3f} M")
+                self.logger.info(
+                    f" Peak GPU Memory (So far)     : {peak_mem_gb:.3f} GB"
+                )
+                self.logger.info(
+                    f" Cumulative Avg Iter Latency  : {avg_iter_time_ms:.2f} ms"
+                )
+                self.logger.info(
+                    f" Accumulated Training Time    : {accumulated_train_time_sec / 3600:.2f} Hours"
+                )
+                self.logger.info("*" * 65)
+                self.logger.info("")
+
+            # => after train
+            self.after_train()
 
     def run_step(self):
         if version.parse(torch.__version__) >= version.parse("2.4"):
