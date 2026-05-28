@@ -24,6 +24,7 @@ from .semantic_kitti import SemanticKITTIDataset, SemanticKITTIImagePointDataset
 from .nuscenes import NuScenesDataset, NuScenesImagePointDataset
 from .waymo import WaymoDataset
 from .hk import HKDataset
+from .toronto3d import Toronto3DDataset
 
 # object
 from .modelnet import ModelNetDataset
