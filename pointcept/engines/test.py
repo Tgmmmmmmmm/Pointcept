@@ -64,8 +64,10 @@ class TesterBase:
 
     def build_model(self):
         model = build_model(self.cfg.model)
-        n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        self.logger.info(f"Num params: {n_parameters}")
+        self.n_parameters = sum(
+            p.numel() for p in model.parameters() if p.requires_grad
+        )
+        self.logger.info(f"Num params: {self.n_parameters}")
         model = create_ddp_model(
             model.cuda(),
             broadcast_buffers=False,
@@ -124,6 +126,12 @@ class SemSegTester(TesterBase):
         assert self.test_loader.batch_size == 1
         logger = get_root_logger()
         logger.info(">>>>>>>>>>>>>>>> Start Evaluation >>>>>>>>>>>>>>>>")
+
+        # 【修改 2】：重置显存峰值，确保测得准
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+
+        batch_time = AverageMeter()
 
         batch_time = AverageMeter()
         intersection_meter = AverageMeter()
@@ -370,6 +378,32 @@ class SemSegTester(TesterBase):
                         accuracy=accuracy_class[i],
                     )
                 )
+
+            # ==========================================================
+            # 【修改 3：在此处插入最终的大满贯数据看板】
+            # ==========================================================
+            peak_mem_gb = (
+                torch.cuda.max_memory_allocated() / (1024**3)
+                if torch.cuda.is_available()
+                else 0.0
+            )
+            avg_latency_ms = batch_time.avg * 1000 if "batch_time" in locals() else 0.0
+            params_m = getattr(self, "n_parameters", 0) / 1e6
+
+            logger.info("")
+            logger.info("*" * 60)
+            logger.info("             FINAL INFERENCE RESOURCE SUMMARY               ")
+            logger.info("*" * 60)
+            logger.info(f" Model Parameters (Trainable) : {params_m:.3f} M")
+            logger.info(f" Peak GPU Memory (Inference)  : {peak_mem_gb:.3f} GB")
+            logger.info(f" Avg Latency per Batch        : {avg_latency_ms:.2f} ms")
+            logger.info("-" * 60)
+            logger.info(f" Mean IoU (mIoU)              : {mIoU:.4f}")
+            logger.info(f" Mean Accuracy (mAcc)         : {mAcc:.4f}")
+            logger.info(f" Overall Accuracy (allAcc)    : {allAcc:.4f}")
+            logger.info("*" * 60)
+            logger.info("")
+
             logger.info("<<<<<<<<<<<<<<<<< End Evaluation <<<<<<<<<<<<<<<<<")
 
     @staticmethod
