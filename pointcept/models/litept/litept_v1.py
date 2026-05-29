@@ -125,6 +125,73 @@ except Exception as e:
             return tokens
 
 
+class STRING(nn.Module):
+    def __init__(self, d, dc):
+        super(STRING, self).__init__()
+        self.d = d
+        self.dc = dc
+
+        # 论文建议学习正交矩阵 P 的基底 [cite: 147]
+        # P = (I - S)(I + S)^-1，其中 S 是反对称矩阵 [cite: 141]
+        self.S = nn.Parameter(torch.zeros(d, d))
+
+        # 论文提到可以将频率设定为可学习参数 [cite: 87, 178]
+        # 初始化可参考 RoPE 的衰减序列 [cite: 76]
+        self.thetas = nn.ParameterList(
+            [
+                nn.Parameter(10000 ** (-2 * torch.arange(d // 2).float() / d))
+                for _ in range(dc)
+            ]
+        )
+
+    def get_orthogonal_P(self):
+        """执行 Cayley 变换以获取正交矩阵 P [cite: 141]"""
+        # 强制反对称性: A = S - S^T [cite: 171]
+        A = self.S - self.S.transpose(0, 1)
+        I = torch.eye(self.d, device=self.S.device)
+        # P = (I - A)(I + A)^-1，使用线性求解器更高效 [cite: 144]
+        return torch.linalg.solve(I + A, I - A)
+
+    def forward(self, positions, tokens):
+        """
+        :param positions: (1, N, dc)
+        :param tokens: (1, H, N, d_head)
+        """
+        # 1. 预处理维度
+        B, H, N, d_head = tokens.shape
+        pos = positions.squeeze(0)  # (N, dc)
+        x = tokens.squeeze(0).transpose(0, 1)  # (N, H, d_h)
+
+        # 2. 获取正交变换 P [cite: 139]
+        P = self.get_orthogonal_P()[:d_head, :d_head]
+
+        # 3. 变换基底：投影到 STRING 空间 [cite: 139]
+        x = torch.matmul(x, P.transpose(0, 1))
+
+        # 4. 执行多维旋转 (RoPE 核心逻辑) [cite: 78, 79]
+        x_left, x_right = x[..., 0::2], x[..., 1::2]
+
+        # 计算累加相位: phi = sum(pos_k * theta_k) [cite: 99]
+        angles = 0
+        for k in range(self.dc):
+            # (N, 1) * (1, d_h//2) -> (N, d_h//2)
+            angles += pos[:, k : k + 1] * self.thetas[k][: d_head // 2]
+
+        cos, sin = angles.cos().unsqueeze(1), angles.sin().unsqueeze(
+            1
+        )  # (N, 1, d_h//2)
+
+        # 复数旋转公式实现 [cite: 66]
+        out_left = x_left * cos - x_right * sin
+        out_right = x_left * sin + x_right * cos
+
+        # 拼接回原始维度
+        out = torch.stack([out_left, out_right], dim=-1).flatten(-2)
+
+        # 5. 返回形状 (1, N, H, d_h) 适配后续 PointROPEAttention 的 squeeze 逻辑
+        return out.unsqueeze(0)
+
+
 class PointROPEAttention(PointModule):
     def __init__(
         self,
@@ -137,6 +204,7 @@ class PointROPEAttention(PointModule):
         attn_drop=0.0,
         proj_drop=0.0,
         order_index=0,
+        use_string_encoding=True,
     ):
         super().__init__()
         assert channels % num_heads == 0
@@ -154,7 +222,12 @@ class PointROPEAttention(PointModule):
         self.softmax = torch.nn.Softmax(dim=-1)
 
         # pointrope
-        self.rope = PointROPE(freq=rope_freq)
+        # 引入STRING编码
+        self.use_string_encoding = use_string_encoding
+        if self.use_string_encoding:
+            self.string_encoding = STRING(d=channels, dc=3)
+        else:
+            self.rope = PointROPE(freq=rope_freq)
 
     @torch.no_grad()
     def get_padding_and_inverse(self, point):
@@ -216,17 +289,45 @@ class PointROPEAttention(PointModule):
 
     def forward(self, point):
 
-        H = self.num_heads
-        K = self.patch_size
-        C = self.channels
+        # 2. 基础参数设置
+        H = self.num_heads  # 注意力头数
+        K = self.patch_size  # 每个patch的点数
+        C = self.channels  # 特征通道数
+        C_per_head = C // H  # 每个头的通道数
 
+        # 3. 获取填充映射和序列信息
         pad, unpad, cu_seqlens = self.get_padding_and_inverse(point)
 
         order = point.serialized_order[self.order_index][pad]
         inverse = unpad[point.serialized_inverse[self.order_index]]
 
+        # 4.2 将特征通道均匀分成H组，每组负责学习一种空间排序模式
+        # chunk操作返回H个张量的列表，每个形状为 [N, C_per_head]
+        feat_groups = point.feat.chunk(H, dim=1)
+
+        # 4.3 为每个特征组应用不同的排序方式
+        feat_ordered_groups = []  # 存储排序后的特征组
+
+        for group_idx, feat_group in enumerate(feat_groups):
+            # 为当前特征组选择排序方式（循环使用可用排序）
+            # 例如：group_idx=0用order_index=0, group_idx=1用order_index=1, 以此类推
+            order_idx = (self.order_index + group_idx) % len(point.serialized_order)
+
+            # 获取该排序方式对应的索引映射
+            group_order = point.serialized_order[order_idx][pad]  # [N_padded]
+
+            # 应用排序：将当前特征组按照选定的空间顺序重新排列
+            # feat_group: [N, C_per_head] -> feat_ordered: [N_padded, C_per_head]
+            feat_ordered = feat_group[group_order]
+
+            feat_ordered_groups.append(feat_ordered)
+
+        # 4.4 将所有排序后的特征组重新合并
+        # 将H个 [N_padded, C_per_head] 张量合并为 [N_padded, C]
+        feat_ordered_combined = torch.cat(feat_ordered_groups, dim=1)
+
         # padding and reshape feat and batch for serialized point patch
-        qkv = self.qkv(point.feat)[order]  # [N, C]
+        qkv = self.qkv(feat_ordered_combined)  # [N_padded, 3*C]
 
         ## apply pointrope
         pos = point.grid_coord[order]  # [N, 3]
@@ -236,25 +337,30 @@ class PointROPEAttention(PointModule):
         q = q.reshape(-1, H, C // H).transpose(0, 1)[None]  # [1, H, N, head_dim]
         k = k.reshape(-1, H, C // H).transpose(0, 1)[None]  # [1, H, N, head_dim]
 
-        # workround to make pointrope cuda float32 happy
-        q = self.rope(q.float(), pos).to(q.dtype)  # [1, H, N, head_dim]
-        k = self.rope(k.float(), pos).to(k.dtype)  # [1, H, N, head_dim]
+        # 处理位置编码：根据`use_string_encoding`决定使用 RoPE 还是 STRING 编码
+        if self.use_string_encoding:
+            # 使用STRING位置编码
+            pos = (
+                point.grid_coord[order].reshape(-1, 3).unsqueeze(0).float()
+            )  # [N, 3] 这里假设使用3D位置
+            # 用STRING进行位置编码
+            q_enc = self.string_encoding(pos, q.float()).to(q.dtype)
+            k_enc = self.string_encoding(pos, k.float()).to(k.dtype)
+            # 【关键修改】：因为 STRING 已经转置过了，这里直接 squeeze 即可得到 [N, H, d_h]
+            q_final = q_enc.squeeze(0)
+            k_final = k_enc.squeeze(0)
+        else:
+            # 使用PointROPE
+            pos = point.grid_coord[order]  # [N, 3]
+            pos = pos.reshape(-1, 3).unsqueeze(0)
+            q_rope = self.rope(q.float(), pos).to(q.dtype)
+            k_rope = self.rope(k.float(), pos).to(k.dtype)
+            q_final = q_rope.squeeze(0).transpose(0, 1)
+            k_final = k_rope.squeeze(0).transpose(0, 1)
 
-        # assemble input for flash attention
-        qkv_rotated = torch.stack(
-            [
-                q.squeeze(0).transpose(0, 1),
-                k.squeeze(0).transpose(0, 1),
-                v.reshape(-1, H, C // H),
-            ],
-            dim=1,
-        )  # [N, 3, H, head_dim]
-
-        if flash_attn is None:
-            raise ImportError(
-                "LitePT forward requires flash_attn, but it is not installed. "
-                "Please install flash_attn to run LitePT attention."
-            )
+        v_final = v.reshape(-1, H, C // H)
+        # 计算注意力
+        qkv_rotated = torch.stack([q_final, k_final, v_final], dim=1)
 
         feat = flash_attn.flash_attn_varlen_qkvpacked_func(
             qkv_rotated,
@@ -265,6 +371,9 @@ class PointROPEAttention(PointModule):
         ).reshape(-1, C)
 
         feat = feat.to(qkv.dtype)
+        # 注意：这里使用group_order对应的逆映射，因为feat是基于排序后特征计算的
+        last_order_idx = (self.order_index + (H - 1)) % len(point.serialized_order)
+        inverse = unpad[point.serialized_inverse[last_order_idx]]
         feat = feat[inverse]
 
         # ffn
