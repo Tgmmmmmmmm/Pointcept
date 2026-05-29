@@ -131,12 +131,11 @@ class STRING(nn.Module):
         self.d = d
         self.dc = dc
 
-        # 论文建议学习正交矩阵 P 的基底 [cite: 147]
-        # P = (I - S)(I + S)^-1，其中 S 是反对称矩阵 [cite: 141]
+        # 论文建议学习正交矩阵 P 的基底
+        # P = (I - S)(I + S)^-1，其中 S 是反对称矩阵
         self.S = nn.Parameter(torch.zeros(d, d))
 
-        # 论文提到可以将频率设定为可学习参数 [cite: 87, 178]
-        # 初始化可参考 RoPE 的衰减序列 [cite: 76]
+        # 初始化可参考 RoPE 的衰减序列
         self.thetas = nn.ParameterList(
             [
                 nn.Parameter(10000 ** (-2 * torch.arange(d // 2).float() / d))
@@ -145,11 +144,11 @@ class STRING(nn.Module):
         )
 
     def get_orthogonal_P(self):
-        """执行 Cayley 变换以获取正交矩阵 P [cite: 141]"""
-        # 强制反对称性: A = S - S^T [cite: 171]
+        """执行 Cayley 变换以获取正交矩阵 P"""
+        # 强制反对称性: A = S - S^T
         A = self.S - self.S.transpose(0, 1)
         I = torch.eye(self.d, device=self.S.device)
-        # P = (I - A)(I + A)^-1，使用线性求解器更高效 [cite: 144]
+        # P = (I - A)(I + A)^-1，使用线性求解器更高效
         return torch.linalg.solve(I + A, I - A)
 
     def forward(self, positions, tokens):
@@ -162,16 +161,16 @@ class STRING(nn.Module):
         pos = positions.squeeze(0)  # (N, dc)
         x = tokens.squeeze(0).transpose(0, 1)  # (N, H, d_h)
 
-        # 2. 获取正交变换 P [cite: 139]
+        # 2. 获取正交变换 P
         P = self.get_orthogonal_P()[:d_head, :d_head]
 
-        # 3. 变换基底：投影到 STRING 空间 [cite: 139]
+        # 3. 变换基底：投影到 STRING 空间
         x = torch.matmul(x, P.transpose(0, 1))
 
-        # 4. 执行多维旋转 (RoPE 核心逻辑) [cite: 78, 79]
+        # 4. 执行多维旋转 (RoPE 核心逻辑)
         x_left, x_right = x[..., 0::2], x[..., 1::2]
 
-        # 计算累加相位: phi = sum(pos_k * theta_k) [cite: 99]
+        # 计算累加相位: phi = sum(pos_k * theta_k)
         angles = 0
         for k in range(self.dc):
             # (N, 1) * (1, d_h//2) -> (N, d_h//2)
@@ -181,7 +180,7 @@ class STRING(nn.Module):
             1
         )  # (N, 1, d_h//2)
 
-        # 复数旋转公式实现 [cite: 66]
+        # 复数旋转公式实现
         out_left = x_left * cos - x_right * sin
         out_right = x_left * sin + x_right * cos
 
