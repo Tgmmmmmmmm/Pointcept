@@ -414,6 +414,7 @@ class GridPooling(PointModule):
         traceable=True,  # record parent and cluster
         re_serialization=False,
         serialization_order="z",
+        rule_matrices=None,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -433,6 +434,7 @@ class GridPooling(PointModule):
 
         self.re_serialization = re_serialization
         self.serialization_order = serialization_order
+        self.rule_matrices = rule_matrices
 
     def forward(self, point: Point):
         if "grid_coord" in point.keys():
@@ -510,7 +512,9 @@ class GridPooling(PointModule):
 
         if self.re_serialization:
             point.serialization(
-                order=self.serialization_order, shuffle_orders=self.shuffle_orders
+                order=self.serialization_order,
+                shuffle_orders=self.shuffle_orders,
+                rule_matrices=self.rule_matrices,
             )
         point.sparsify()
         return point
@@ -594,8 +598,9 @@ class Embedding(PointModule):
 class LitePT(PointModule):
     def __init__(
         self,
-        in_channels=4,
-        order=("z", "z-trans", "hilbert", "hilbert-trans"),
+        in_channels=6,
+        order=("z", "z-trans"),
+        rule_matrices=None,  # 接收矩阵列表
         stride=(2, 2, 2, 2),
         enc_depths=(2, 2, 2, 6, 2),
         enc_channels=(36, 72, 144, 252, 504),
@@ -642,6 +647,31 @@ class LitePT(PointModule):
         assert self.enc_mode or self.num_stages == len(dec_num_head) + 1
         assert self.enc_mode or self.num_stages == len(dec_patch_size) + 1
 
+        # 1. 规范化并解析矩阵配置 (自动判断是几条曲线)
+        self.rule_matrices = self._parse_rule_matrices(rule_matrices)
+        num_diy_rules = len(self.rule_matrices) if self.rule_matrices else 0
+
+        # 2. 核心逻辑：自动展开 order 列表
+        raw_order = [order] if isinstance(order, str) else list(order)
+        self.order = []
+
+        for o in raw_order:
+            if o == "diy":
+                assert num_diy_rules > 0, "使用 diy order 但没有传入 rule_matrices!"
+                # 传入了几个规则，就裂变出几条曲线
+                for i in range(num_diy_rules):
+                    self.order.append(f"diy_{i}")
+
+            elif o == "diy-trans":
+                assert (
+                    num_diy_rules > 0
+                ), "使用 diy-trans order 但没有传入 rule_matrices!"
+                for i in range(num_diy_rules):
+                    self.order.append(f"diy_{i}-trans")
+
+            else:
+                self.order.append(o)
+
         # norm layers
         bn_layer = partial(nn.BatchNorm1d, eps=1e-3, momentum=0.01)
         ln_layer = nn.LayerNorm
@@ -676,6 +706,7 @@ class LitePT(PointModule):
                         act_layer=act_layer,
                         re_serialization=enc_attn[s],
                         serialization_order=self.order,
+                        rule_matrices=self.rule_matrices,
                     ),
                     name="down",
                 )
@@ -753,20 +784,69 @@ class LitePT(PointModule):
                     )
                 self.dec.add(module=dec, name=f"dec{s}")
 
+    def _parse_rule_matrices(self, rule_matrices):
+        """
+        极其鲁棒的矩阵解析器，支持多种直觉写法：
+        写法0: M1 -> 只有一条曲线，使用1个矩阵 (传入单矩阵)
+        写法1: [M1, M2] -> 解析为 2 条独立的曲线，每条使用 1 个矩阵
+        写法2: [[M1, M2], [M3]] -> 解析为 2 条曲线，第一条交替使用 M1/M2，第二条使用 M3
+        """
+        if rule_matrices is None:
+            return []
+
+        def to_tensor(m):
+            return (
+                torch.tensor(m, dtype=torch.int32)
+                if not isinstance(m, torch.Tensor)
+                else m.to(torch.int32)
+            )
+
+        def is_2d_matrix(obj):
+            """探测器：判断一个对象是否是单一的 2D 矩阵 (支持 Tensor 或嵌套 List)"""
+            if isinstance(obj, torch.Tensor):
+                return obj.ndim == 2
+            if isinstance(obj, (list, tuple)):
+                if len(obj) == 0:
+                    return False
+                # 检查第一行是否还是列表
+                if not isinstance(obj[0], (list, tuple)):
+                    return False
+                # [核心逻辑]：检查第一行的第一个元素，如果是纯数字，说明到尽头了，这是个2D矩阵
+                if not isinstance(obj[0][0], (int, float)):
+                    return False
+                return True
+            return False
+
+        # 情况 0: 整个 rule_matrices 就是一个单独的 2D 矩阵
+        if is_2d_matrix(rule_matrices):
+            return [[to_tensor(rule_matrices)]]
+
+        parsed = []
+        if isinstance(rule_matrices, (list, tuple)):
+            for item in rule_matrices:
+                if is_2d_matrix(item):
+                    # 情况 1: item 本身是一个 2D 矩阵 -> 视为一条独立曲线
+                    parsed.append([to_tensor(item)])
+                elif isinstance(item, (list, tuple)) or (
+                    isinstance(item, torch.Tensor) and item.ndim == 3
+                ):
+                    # 情况 2: item 是一个列表，里面装了多个矩阵 -> 视为一条交替使用矩阵的曲线
+                    parsed.append([to_tensor(m) for m in item])
+                else:
+                    raise ValueError(f"无法解析矩阵配置，结构不合法: {item}")
+            return parsed
+
+        return []
+
     def forward(self, data_dict):
-        """
-        data_dict is the batched input point cloud, it should contain as least:
-        1. feat [N, input_dim]: input feature for the point cloud
-        2. grid_coord [N, 3]: voxelized coordinate after grid sampling
-           or/and
-           coord [N, 3]: original coordinate + grid_size: grid_size used for grid sampling
-        3. offset [batch_size]: separator of point clouds in batched data
-           or/and
-           batch [N]: batch index of each point
-        """
         point = Point(data_dict)
         if self.enc_attn[0]:
-            point.serialization(order=self.order, shuffle_orders=self.shuffle_orders)
+
+            point.serialization(
+                order=self.order,
+                shuffle_orders=self.shuffle_orders,
+                rule_matrices=self.rule_matrices,
+            )
         point.sparsify()
 
         point = self.embedding(point)
