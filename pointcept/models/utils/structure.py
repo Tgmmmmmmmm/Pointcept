@@ -51,7 +51,7 @@ class Point(Dict):
             self["offset"] = batch2offset(self.batch)
 
     def serialization(
-        self, order="z", depth=None, shuffle_orders=False, rule_matrix=None
+        self, order="z", depth=None, shuffle_orders=False, rule_matrices=None
     ):
         """
         Point Cloud Serialization
@@ -94,7 +94,7 @@ class Point(Dict):
                 self.batch,
                 depth,
                 order=order_,
-                rule_matrix=rule_matrix,
+                rule_matrices=rule_matrices,
             )
             for order_ in order
         ]

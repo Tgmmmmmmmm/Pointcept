@@ -176,17 +176,51 @@ class SerializedAttention(PointModule):
                 offset2bincount(point.offset).min().tolist(), self.patch_size_max
             )
 
-        H = self.num_heads
-        K = self.patch_size
-        C = self.channels
+        # 2. 基础参数设置
+        H = self.num_heads  # 注意力头数
+        K = self.patch_size  # 每个patch的点数
+        C = self.channels  # 特征通道数
+        C_per_head = C // H  # 每个头的通道数
 
+        # 3. 获取填充映射和序列信息
         pad, unpad, cu_seqlens = self.get_padding_and_inverse(point)
+        # pad: [N_padded] - 填充后的物理索引到原始逻辑索引的映射
+        # unpad: [N_original] - 原始逻辑索引到填充后物理索引的映射
+        # cu_seqlens: 每个序列的起始指针，用于Flash Attention
 
-        order = point.serialized_order[self.order_index][pad]
-        inverse = unpad[point.serialized_inverse[self.order_index]]
+        # 4. ========== 方案二：特征通道分组多排序 ==========
 
-        # padding and reshape feat and batch for serialized point patch
-        qkv = self.qkv(point.feat)[order]
+        # # 4.1 获取原始点云特征 [N, C]
+        # original_feat = point.feat
+
+        # 4.2 将特征通道均匀分成H组，每组负责学习一种空间排序模式
+        # chunk操作返回H个张量的列表，每个形状为 [N, C_per_head]
+        feat_groups = point.feat.chunk(H, dim=1)
+
+        # 4.3 为每个特征组应用不同的排序方式
+        feat_ordered_groups = []  # 存储排序后的特征组
+
+        for group_idx, feat_group in enumerate(feat_groups):
+            # 为当前特征组选择排序方式（循环使用可用排序）
+            # 例如：group_idx=0用order_index=0, group_idx=1用order_index=1, 以此类推
+            order_idx = (self.order_index + group_idx) % len(point.serialized_order)
+
+            # 获取该排序方式对应的索引映射
+            group_order = point.serialized_order[order_idx][pad]  # [N_padded]
+
+            # 应用排序：将当前特征组按照选定的空间顺序重新排列
+            # feat_group: [N, C_per_head] -> feat_ordered: [N_padded, C_per_head]
+            feat_ordered = feat_group[group_order]
+
+            feat_ordered_groups.append(feat_ordered)
+
+        # 4.4 将所有排序后的特征组重新合并
+        # 将H个 [N_padded, C_per_head] 张量合并为 [N_padded, C]
+        feat_ordered_combined = torch.cat(feat_ordered_groups, dim=1)
+
+        # 4.5 计算QKV（在合并后的排序特征上进行）
+        # 此时特征已经包含了多种空间排序信息
+        qkv = self.qkv(feat_ordered_combined)  # [N_padded, 3*C]
 
         if not self.enable_flash:
             # encode and reshape qkv: (N', K, 3, H, C') => (3, N', H, K, C')
@@ -220,6 +254,13 @@ class SerializedAttention(PointModule):
                 softmax_scale=self.scale,
             ).reshape(-1, C)
             feat = feat.to(qkv.dtype)
+
+        # 6. ========== 恢复原始点云顺序 ==========
+
+        # 使用最后一个排序方式的逆映射恢复顺序
+        # 注意：这里使用group_order对应的逆映射，因为feat是基于排序后特征计算的
+        last_order_idx = (self.order_index + (H - 1)) % len(point.serialized_order)
+        inverse = unpad[point.serialized_inverse[last_order_idx]]
         feat = feat[inverse]
 
         # ffn
@@ -528,6 +569,7 @@ class PointTransformerV3(PointModule):
         self,
         in_channels=6,
         order=("z", "z-trans"),
+        rule_matrices=None,  # 接收矩阵列表
         stride=(2, 2, 2, 2),
         enc_depths=(2, 2, 2, 6, 2),
         enc_channels=(32, 64, 128, 256, 512),
@@ -572,6 +614,31 @@ class PointTransformerV3(PointModule):
         assert self.enc_mode or self.num_stages == len(dec_channels) + 1
         assert self.enc_mode or self.num_stages == len(dec_num_head) + 1
         assert self.enc_mode or self.num_stages == len(dec_patch_size) + 1
+
+        # 1. 规范化并解析矩阵配置 (自动判断是几条曲线)
+        self.rule_matrices = self._parse_rule_matrices(rule_matrices)
+        num_diy_rules = len(self.rule_matrices) if self.rule_matrices else 0
+
+        # 2. 核心逻辑：自动展开 order 列表
+        raw_order = [order] if isinstance(order, str) else list(order)
+        self.order = []
+
+        for o in raw_order:
+            if o == "diy":
+                assert num_diy_rules > 0, "使用 diy order 但没有传入 rule_matrices!"
+                # 传入了几个规则，就裂变出几条曲线
+                for i in range(num_diy_rules):
+                    self.order.append(f"diy_{i}")
+
+            elif o == "diy-trans":
+                assert (
+                    num_diy_rules > 0
+                ), "使用 diy-trans order 但没有传入 rule_matrices!"
+                for i in range(num_diy_rules):
+                    self.order.append(f"diy_{i}-trans")
+
+            else:
+                self.order.append(o)
 
         # norm layers
         if pdnorm_bn:
@@ -703,10 +770,68 @@ class PointTransformerV3(PointModule):
                     )
                 self.dec.add(module=dec, name=f"dec{s}")
 
+    def _parse_rule_matrices(self, rule_matrices):
+        """
+        极其鲁棒的矩阵解析器，支持多种直觉写法：
+        写法0: M1 -> 只有一条曲线，使用1个矩阵 (传入单矩阵)
+        写法1: [M1, M2] -> 解析为 2 条独立的曲线，每条使用 1 个矩阵
+        写法2: [[M1, M2], [M3]] -> 解析为 2 条曲线，第一条交替使用 M1/M2，第二条使用 M3
+        """
+        if rule_matrices is None:
+            return []
+
+        def to_tensor(m):
+            return (
+                torch.tensor(m, dtype=torch.int32)
+                if not isinstance(m, torch.Tensor)
+                else m.to(torch.int32)
+            )
+
+        def is_2d_matrix(obj):
+            """探测器：判断一个对象是否是单一的 2D 矩阵 (支持 Tensor 或嵌套 List)"""
+            if isinstance(obj, torch.Tensor):
+                return obj.ndim == 2
+            if isinstance(obj, (list, tuple)):
+                if len(obj) == 0:
+                    return False
+                # 检查第一行是否还是列表
+                if not isinstance(obj[0], (list, tuple)):
+                    return False
+                # [核心逻辑]：检查第一行的第一个元素，如果是纯数字，说明到尽头了，这是个2D矩阵
+                if not isinstance(obj[0][0], (int, float)):
+                    return False
+                return True
+            return False
+
+        # 情况 0: 整个 rule_matrices 就是一个单独的 2D 矩阵
+        if is_2d_matrix(rule_matrices):
+            return [[to_tensor(rule_matrices)]]
+
+        parsed = []
+        if isinstance(rule_matrices, (list, tuple)):
+            for item in rule_matrices:
+                if is_2d_matrix(item):
+                    # 情况 1: item 本身是一个 2D 矩阵 -> 视为一条独立曲线
+                    parsed.append([to_tensor(item)])
+                elif isinstance(item, (list, tuple)) or (
+                    isinstance(item, torch.Tensor) and item.ndim == 3
+                ):
+                    # 情况 2: item 是一个列表，里面装了多个矩阵 -> 视为一条交替使用矩阵的曲线
+                    parsed.append([to_tensor(m) for m in item])
+                else:
+                    raise ValueError(f"无法解析矩阵配置，结构不合法: {item}")
+            return parsed
+
+        return []
+
     def forward(self, data_dict):
         point = Point(data_dict)
-        rule_matrix = torch.tensor([[1, 1, 1],[0, 1, 1],[1, 0, 1]], dtype=torch.int32)
-        point.serialization(order=self.order, shuffle_orders=self.shuffle_orders,rule_matrix=rule_matrix)
+
+        point.serialization(
+            order=self.order,
+            shuffle_orders=self.shuffle_orders,
+            rule_matrices=self.rule_matrices,
+        )
         point.sparsify()
 
         point = self.embedding(point)
