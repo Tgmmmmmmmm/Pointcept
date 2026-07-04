@@ -22,8 +22,9 @@ from pointcept.datasets import build_dataset, collate_fn
 from pointcept.models import build_model
 from pointcept.utils.logger import get_root_logger
 from pointcept.utils.registry import Registry
-from pointcept.utils.misc import (
+from utils.misc import (
     AverageMeter,
+    count_parameters,
     intersection_and_union,
     intersection_and_union_gpu,
     make_dirs,
@@ -35,6 +36,101 @@ except:
     pointops = None
 
 TESTERS = Registry("testers")
+
+
+def count_parameters(model, logger=None, max_depth=None):
+    """统计模型参数：总参数量（全部/可训练）及递归到各子模块的参数量。
+
+    Args:
+        model: nn.Module
+        logger: 若提供则输出统计信息，否则仅返回数值
+        max_depth: 模块层级最大深度，None 表示不限制（按完整路径名深度）
+
+    Returns:
+        int: 可训练参数量
+    """
+    total_all = sum(p.numel() for p in model.parameters())
+    total_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total_all_M = total_all / 1e6
+    total_trainable_M = total_trainable / 1e6
+
+    # 每个模块的「直接」参数量（不含子模块），用于层级汇总
+    def _direct_params(module, trainable_only=False):
+        gen = module.parameters(recurse=False)
+        if trainable_only:
+            return sum(p.numel() for p in gen if p.requires_grad)
+        return sum(p.numel() for p in module.parameters(recurse=False))
+
+    # 递归收集：完整路径 -> (总参数, 可训练, 直接参数, 深度)
+    rows = []
+    for full_name, module in model.named_modules():
+        if full_name == "":
+            continue
+        depth = full_name.count(".") + 1
+        if max_depth is not None and depth > max_depth:
+            continue
+        n_all = sum(p.numel() for p in module.parameters())
+        n_trainable = sum(p.numel() for p in module.parameters() if p.requires_grad)
+        n_direct = _direct_params(module)
+        n_direct_trainable = _direct_params(module, trainable_only=True)
+        if n_all == 0:
+            continue
+        pct = 100.0 * n_all / total_all if total_all else 0
+        short_name = full_name.split(".")[-1]
+        rows.append(
+            (
+                full_name,
+                short_name,
+                depth,
+                n_all,
+                n_trainable,
+                n_direct,
+                n_direct_trainable,
+                pct,
+            )
+        )
+
+    # 按参数量从大到小排，同层级内再按路径排
+    rows.sort(key=lambda x: (-x[3], x[0]))
+
+    # 按模块类型汇总（仅统计该层直接参数）
+    type_stats = {}
+    for full_name, module in model.named_modules():
+        n_direct = _direct_params(module)
+        if n_direct == 0:
+            continue
+        tname = type(module).__name__
+        type_stats[tname] = type_stats.get(tname, 0) + n_direct
+    type_list = sorted(type_stats.items(), key=lambda x: -x[1])
+
+    if logger is not None:
+        logger.info("=> Parameter statistics:")
+        logger.info(f"    Total: {total_all:,} ({total_all_M:.4f}M)")
+        logger.info(f"    Trainable: {total_trainable:,} ({total_trainable_M:.4f}M)")
+        logger.info("    By layer type (direct params only):")
+        for tname, n in type_list:
+            pct = 100.0 * n / total_all if total_all else 0
+            logger.info(f"      {tname}: {n:,} ({n/1e6:.4f}M, {pct:.1f}%)")
+        logger.info("    Per module (recursive, sorted by params):")
+        for (
+            full_name,
+            short_name,
+            depth,
+            n_all,
+            n_trainable,
+            n_direct,
+            n_direct_tr,
+            pct,
+        ) in rows:
+            indent = "      " + "  " * (depth - 1)
+            n_all_M = n_all / 1e6
+            direct_s = f", direct: {n_direct:,}" if n_direct != n_all else ""
+            logger.info(
+                f"{indent}{full_name}: {n_all:,} ({n_all_M:.4f}M, {pct:.1f}%) "
+                f"[trainable: {n_trainable:,}{direct_s}]"
+            )
+
+    return total_trainable
 
 
 class TesterBase:
@@ -64,9 +160,7 @@ class TesterBase:
 
     def build_model(self):
         model = build_model(self.cfg.model)
-        self.n_parameters = sum(
-            p.numel() for p in model.parameters() if p.requires_grad
-        )
+        self.n_parameters = count_parameters(model, logger=self.logger)
         self.logger.info(f"Num params: {self.n_parameters}")
         model = create_ddp_model(
             model.cuda(),
